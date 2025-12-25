@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -20,11 +21,17 @@ import (
 	"sync"
 	"time"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/gorilla/websocket"
 	"github.com/rs/cors"
+	"github.com/wailsapp/wails/v2"
+	"github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/mac"
 )
 
-const Version = "1.3.6"
+const Version = "2.0.0"
 
 // 新增：支持人类可读单位的 ByteSize 类型
 type ByteSize int64
@@ -63,13 +70,44 @@ func (b *ByteSize) Set(value string) error {
 
 // 全局配置变量（由 flag 解析）
 var (
-	port      = flag.Int("port", 3027, "服务监听端口")
-	uploadDir = flag.String("upload-dir", "uploads", "文件上传目录")
-	maxSize   = ByteSize(50 << 20) // 默认 50 MiB
+	port       = flag.Int("port", 0, "服务监听端口 (0 = 优先读取配置文件)")
+	uploadDir  = flag.String("upload-dir", "", "文件上传目录 (默认为 'uploads')")
+	serverMode = flag.Bool("server", false, "纯服务端模式 (不启动 GUI)")
+	maxSize    = ByteSize(50 << 20) // 默认 50 MiB
 )
 
-//go:embed public
-var staticFiles embed.FS
+type Config struct {
+	Port      int    `json:"port"`
+	UploadDir string `json:"upload_dir"`
+}
+
+func loadConfig() (*Config, error) {
+	// 获取可执行文件所在目录
+	ex, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	configPath := filepath.Join(filepath.Dir(ex), "config.json")
+
+	// 如果是开发环境（go run），可能找不到 correct executable path，尝试当前目录
+	if _, err := os.Stat(configPath); os.IsNotExist(err) {
+		configPath = "config.json"
+	}
+
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, err
+	}
+
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+//go:embed all:frontend/dist
+var assets embed.FS
 
 var (
 	startTime = time.Now()
@@ -81,6 +119,8 @@ var (
 
 	fileList = make(map[string]FileInfo)
 	filesMu  sync.RWMutex
+
+	db *sql.DB
 )
 
 type Message struct {
@@ -103,11 +143,13 @@ type ServiceInfo struct {
 }
 
 type FileInfo struct {
-	Name      string    `json:"name"`
-	SavedName string    `json:"savedName"`
-	Size      int64     `json:"size"`
-	Uploaded  time.Time `json:"uploaded"`
-	URL       string    `json:"url"`
+	Name       string    `json:"name"`
+	SavedName  string    `json:"savedName"`
+	Size       int64     `json:"size"`
+	Uploaded   time.Time `json:"uploaded"`
+	URL        string    `json:"url"`
+	UploaderID string    `json:"uploaderId"`
+	MimeType   string    `json:"mimeType"`
 }
 
 var upgrader = websocket.Upgrader{
@@ -172,10 +214,38 @@ func broadcast(msg WSMessage) {
 	clientsMu.RLock()
 	defer clientsMu.RUnlock()
 
+	// 持久化到群聊 (target = "group")
+	if msg.Type == "message" {
+		saveMessage("group", msg.Data)
+	}
+
 	data, _ := json.Marshal(msg)
 	for client := range clients {
 		if err := client.WriteMessage(websocket.TextMessage, data); err != nil {
 			log.Printf("广播失败: %v", err)
+		}
+	}
+}
+
+func saveMessage(chatId string, m Message) {
+	if db == nil {
+		return
+	}
+	_, err := db.Exec(`INSERT INTO messages (chat_id, sender, receiver, text, time) VALUES (?, ?, ?, ?, ?)`,
+		chatId, m.From, m.To, m.Text, m.Time)
+	if err != nil {
+		log.Printf("保存消息失败: %v", err)
+		return
+	}
+
+	// 限制保留 100 条
+	var count int
+	db.QueryRow(`SELECT COUNT(*) FROM messages WHERE chat_id = ?`, chatId).Scan(&count)
+	if count > 100 {
+		_, err = db.Exec(`DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE chat_id = ? ORDER BY id ASC LIMIT ?)`,
+			chatId, count-100)
+		if err != nil {
+			log.Printf("清理旧消息失败: %v", err)
 		}
 	}
 }
@@ -366,6 +436,13 @@ func sendPrivateHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().Format("15:04:05")
 	payload := WSMessage{Type: "private", Data: Message{Text: req.Message, From: req.From, To: req.To, Time: now}}
+
+	// 持久化私聊 (chat_id 用双方 ID 排序组合以唯一标识会话)
+	ids := []string{req.From, req.To}
+	sort.Strings(ids)
+	chatId := "private:" + strings.Join(ids, "-")
+	saveMessage(chatId, payload.Data)
+
 	data, _ := json.Marshal(payload)
 	// 发给对方
 	if err := targetConn.WriteMessage(websocket.TextMessage, data); err != nil {
@@ -407,11 +484,6 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ext := filepath.Ext(handler.Filename)
-	if ext == "" {
-		http.Error(w, "Invalid file", http.StatusBadRequest)
-		return
-	}
-
 	savedName := fmt.Sprintf("%d%s", time.Now().UnixNano(), ext)
 	savePath := filepath.Join(*uploadDir, savedName)
 
@@ -429,12 +501,22 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 获取文件 MIME 类型
+	mimeType := handler.Header.Get("Content-Type")
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	uploaderID := r.FormValue("uploaderId")
+
 	info := FileInfo{
-		Name:      handler.Filename,
-		SavedName: savedName,
-		Size:      handler.Size,
-		Uploaded:  time.Now(),
-		URL:       "/files/" + savedName,
+		Name:       handler.Filename,
+		SavedName:  savedName,
+		Size:       handler.Size,
+		Uploaded:   time.Now(),
+		URL:        "/files/" + savedName,
+		UploaderID: uploaderID,
+		MimeType:   mimeType,
 	}
 
 	filesMu.Lock()
@@ -442,11 +524,7 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 	filesMu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"fileUrl":  info.URL,
-		"fileName": info.Name,
-		"fileSize": info.Size,
-	})
+	json.NewEncoder(w).Encode(info)
 }
 
 func listFilesHandler(w http.ResponseWriter, r *http.Request) {
@@ -517,13 +595,13 @@ func deleteFileHandler(w http.ResponseWriter, r *http.Request) {
 
 	path := r.URL.Path[len("/api/files/"):]
 	savedName := filepath.Base(path)
-	if savedName == "" || strings.Contains(savedName, "..") || !strings.Contains(path, savedName) {
+	if savedName == "" || savedName == "." || savedName == "/" {
 		http.Error(w, "Invalid filename", http.StatusBadRequest)
 		return
 	}
 
 	filesMu.RLock()
-	_, exists := fileList[savedName]
+	info, exists := fileList[savedName]
 	filesMu.RUnlock()
 
 	if !exists {
@@ -531,7 +609,20 @@ func deleteFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 权限校验：如果提供了 callerId，则检查是否匹配
+	callerID := r.URL.Query().Get("callerId")
+	if callerID != "" && info.UploaderID != "" && info.UploaderID != callerID {
+		http.Error(w, "Permission denied", http.StatusForbidden)
+		return
+	}
+
 	filePath := filepath.Join(*uploadDir, savedName)
+	// 再次确保路径安全
+	if !strings.HasPrefix(filepath.Clean(filePath), filepath.Clean(*uploadDir)) {
+		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
+
 	if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
 		log.Printf("删除文件失败 %s: %v", filePath, err)
 		http.Error(w, "Server error", http.StatusInternalServerError)
@@ -594,6 +685,54 @@ func infoHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(info)
 }
 
+func historyHandler(w http.ResponseWriter, r *http.Request) {
+	chatId := r.URL.Query().Get("chatId")
+	if chatId == "" {
+		chatId = "group"
+	}
+
+	rows, err := db.Query(`SELECT sender, receiver, text, time FROM messages WHERE chat_id = ? ORDER BY id ASC`, chatId)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	var history []Message
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.From, &m.To, &m.Text, &m.Time); err != nil {
+			continue
+		}
+		history = append(history, m)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(history)
+}
+
+func initDB() {
+	var err error
+	dbPath := filepath.Join(filepath.Dir(*uploadDir), "chat.db")
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		log.Fatalf("无法打开数据库: %v", err)
+	}
+
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS messages (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		chat_id TEXT,
+		sender TEXT,
+		receiver TEXT,
+		text TEXT,
+		time TEXT
+	)`)
+	if err != nil {
+		log.Fatalf("无法创建表: %v", err)
+	}
+	log.Printf("📁 数据库已初始化: %s", dbPath)
+}
+
 func mustMarshal(v interface{}) []byte {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -602,54 +741,137 @@ func mustMarshal(v interface{}) []byte {
 	return b
 }
 
-func main() {
-	printLogo()
-	// 解析命令行参数
-	flag.Var(&maxSize, "max-size", "单文件最大大小，支持 100M、2G、0.5G 或字节数（默认 50M）")
-	flag.Parse()
-
+func runServer() {
 	// 创建上传目录（使用配置值）
 	if err := os.MkdirAll(*uploadDir, 0755); err != nil {
 		log.Fatalf("❌ 无法创建上传目录 %s: %v", *uploadDir, err)
 	}
 
-	rand.Seed(time.Now().UnixNano())
 	localIP := getLocalIP()
 	addr := fmt.Sprintf(":%d", *port)
 
-	// 静态资源
-	publicFS, err := fs.Sub(staticFiles, "public")
+	// 静态资源 (统一使用 frontend/dist)
+	publicFS, err := fs.Sub(assets, "frontend/dist")
 	if err != nil {
-		panic(err)
+		log.Printf("❌ 无法挂载静态资源: %v", err)
 	}
-	http.Handle("/", http.FileServer(http.FS(publicFS)))
+
+	mux := http.NewServeMux()
+	if err == nil {
+		mux.Handle("/", http.FileServer(http.FS(publicFS)))
+	}
 
 	// API 路由
-	http.HandleFunc("/ws", wsHandler)
-	http.HandleFunc("/send", sendHandler)
-	http.HandleFunc("/send/private", sendPrivateHandler)
-	// （保留原上传接口用于兼容），但推荐使用 WebRTC P2P 传输
-	http.HandleFunc("/upload", uploadHandler)
-	http.HandleFunc("/api/files", listFilesHandler)
-	http.HandleFunc("/api/files/all", listAllFilesHandler)
-	http.HandleFunc("/api/files/", deleteFileHandler)
-	http.HandleFunc("/api/files/all/", deleteRealFileHandler)
-	http.HandleFunc("/info", infoHandler)
+	mux.HandleFunc("/ws", wsHandler)
+	mux.HandleFunc("/send", sendHandler)
+	mux.HandleFunc("/send/private", sendPrivateHandler)
+	mux.HandleFunc("/upload", uploadHandler)
+	mux.HandleFunc("/api/files", listFilesHandler)
+	mux.HandleFunc("/api/files/all", listAllFilesHandler)
+	mux.HandleFunc("/api/files/", deleteFileHandler)
+	mux.HandleFunc("/api/files/all/", deleteRealFileHandler)
+	mux.HandleFunc("/info", infoHandler)
+	mux.HandleFunc("/api/history", historyHandler)
 
-	// 文件下载服务（使用配置的 uploadDir）
-	http.Handle("/files/", http.StripPrefix("/files/", http.FileServer(http.Dir(*uploadDir))))
+	// 文件下载服务
+	mux.Handle("/files/", http.StripPrefix("/files/", http.FileServer(http.Dir(*uploadDir))))
 
-	handler := cors.AllowAll().Handler(http.DefaultServeMux)
+	handler := cors.AllowAll().Handler(mux)
 
-	fmt.Println("🚀 聊天服务已启动")
+	initDB()
+	fmt.Println("🚀 聊天服务已启动 (Background)")
 	fmt.Printf("   WebSocket: ws://%s:%d/ws\n", localIP, *port)
 	fmt.Printf("   发送消息:  POST http://%s:%d/send\n", localIP, *port)
 	fmt.Printf("   上传文件:  POST http://%s:%d/upload\n", localIP, *port)
 	fmt.Printf("   服务信息:  GET  http://%s:%d/info\n", localIP, *port)
 	fmt.Printf("   文件管理:  http://%s:%d/files.html\n", localIP, *port)
 	fmt.Printf("   前端页面:   http://%s:%d/\n", localIP, *port)
-	fmt.Println("   按 Ctrl+C 停止服务")
-	fmt.Printf("   配置: 端口=%d, 上传目录=%s, 最大大小=%.1f MB\n", *port, *uploadDir, float64(maxSize)/(1<<20))
+	fmt.Printf("   配置: 端口=%d, 上传目录=%s\n", *port, *uploadDir)
 
-	log.Fatal(http.ListenAndServe(addr, handler))
+	if err := http.ListenAndServe(addr, handler); err != nil {
+		log.Printf("Server start error: %s", err)
+	}
+}
+
+func main() {
+	// 自定义帮助信息
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "\nGo Chat v%s\n", Version)
+		fmt.Fprintf(os.Stderr, "Usage: %s [options]\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Options:\n")
+		flag.PrintDefaults()
+		fmt.Fprintf(os.Stderr, "\nExamples:\n")
+		fmt.Fprintf(os.Stderr, "  %s -server -port 8080\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s -upload-dir /data/files\n\n", os.Args[0])
+	}
+
+	// 解析命令行参数
+	flag.Var(&maxSize, "max-size", "单文件最大大小 (e.g. 10m, 1g)")
+	flag.Parse()
+
+	// 尝试加载配置文件
+	cfg, cfgErr := loadConfig()
+	if cfgErr == nil {
+		if *port == 0 && cfg.Port > 0 {
+			*port = cfg.Port
+		}
+		if *uploadDir == "uploads" && cfg.UploadDir != "" {
+			*uploadDir = cfg.UploadDir
+		}
+	}
+
+	// 默认值回退
+	if *port == 0 {
+		*port = 3027
+	}
+	if *uploadDir == "" {
+		*uploadDir = "uploads"
+	}
+
+	// 打印启动 Logo
+	printLogo()
+
+	// 如果是服务端模式，直接阻塞运行
+	if *serverMode {
+		fmt.Println("🔥 运行在纯服务端模式 (Server Mode)")
+		runServer()
+		return
+	}
+
+	// 否则后台启动 HTTP Server
+	go runServer()
+
+	// 启动 Wails App
+	app := NewApp()
+
+	err := wails.Run(&options.App{
+		Title:  "Go Chat",
+		Width:  1024,
+		Height: 768,
+		AssetServer: &assetserver.Options{
+			Assets: assets,
+		},
+		BackgroundColour: &options.RGBA{R: 240, G: 242, B: 245, A: 1},
+		OnStartup:        app.startup,
+		Bind: []interface{}{
+			app,
+		},
+		Mac: &mac.Options{
+			TitleBar: &mac.TitleBar{
+				TitlebarAppearsTransparent: true,
+				HideTitle:                  false,
+				HideTitleBar:               false,
+				FullSizeContent:            true,
+				UseToolbar:                 false,
+				HideToolbarSeparator:       true,
+			},
+			Appearance:           mac.NSAppearanceNameDarkAqua,
+			WebviewIsTransparent: true,
+			WindowIsTranslucent:  true,
+		},
+	})
+
+	if err != nil {
+		println("Error:", err.Error())
+	}
 }

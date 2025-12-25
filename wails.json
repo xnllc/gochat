@@ -1,0 +1,14 @@
+{
+  "name": "go-chat",
+  "version": "2.0.0",
+  "author": {
+    "name": "User",
+    "email": "user@example.com"
+  },
+  "frontend:install": "npm install",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dir": "frontend",
+  "wailsjsdir": "./frontend/src",
+  "outputfilename": "go-chat"
+}

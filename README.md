@@ -1,99 +1,110 @@
-# 📄 Go 聊天室项目说明文档,局域网发消息发文件测试使用
-
----
+# 📄 Go Chat 实时聊天系统
 
 ## 🎯 项目简介
 
-这是一个基于 **Go 语言** 学习开发的轻量级 **实时聊天系统**，支持：
+这是一个基于 **Go (Wails)** + **Vue 3** 开发的跨平台实时聊天应用。支持：
 
-- 多人实时文字聊天（WebSocket）
-- 文件上传与分享（图片自动预览，其他文件可下载）
-- 系统消息通知（用户上线/离线）
-- 响应式网页界面（适配桌面与手机）
-
-适用于内网协作、学习演示或小型团队沟通。
-
-下载go-chat.exe 双击打开运行即可
-
-
-## 示例截图
-
-
-<img src="./public/img1.png" alt="示例图 1" style="width:100%; max-width: 300px;">
-<img src="./public/img2.png" alt="示例图 2" style="width:100%; max-width: 300px;">
-
-
-
-## 📁 项目结构
-
-```
-gochat/
-├── go.mod                # Go 模块定义
-├── main.go               # 服务端主程序
-└── public/
-    ├── index.html        # 聊天主界面
-    └── files.html        # 文件管理页
-```
-
-文件默认上传至 `./uploads/` 目录。
-
-文件本身保存在服务器的 `./uploads/` 目录下，但数据（如上传时间）只存在于内存消息中， **重启服务后会清理** 。
+- 🖥️ **跨平台桌面应用** (Windows, macOS, Linux)
+- 🌍 **浏览器直接访问** (支持局域网内其他设备访问)
+- 💬 **实时聊天** (支持群聊和私聊)
+- 📁 **文件分享** (支持拖拽上传)
 
 ---
 
-## ⚙️ 运行环境要求
+## 🚀 快速开始
 
+### 1. 下载/运行
+下载编译好的 `go-chat` 程序，双击直接运行。
+
+### 2. 浏览器访问
+程序启动后，您可以在本机或局域网内的其他设备（手机、平板）通过浏览器访问：
+
+> `http://<电脑IP>:<端口>`
+
+*默认端口为 **3027**，例如：`http://192.168.1.5:3027`*
+
+---
+
+## ⚙️ 配置说明 (config.json)
+
+程序目录下支持 `config.json` 配置文件，可直接修改端口等设置，无需重新编译。
+如果文件不存在，程序会使用默认值。
+
+**config.json 示例：**
+```json
+{
+  "port": 3027,
+  "upload_dir": "uploads"
+}
+```
+
+- `port`: 服务监听端口 (默认 3027)
+- `upload_dir`: 文件上传保存目录
+
+---
+
+## 🛠️ 开发与构建
+
+### 环境要求
 - Go 1.20+
-- 网络可访问（部署后通过浏览器访问）
-- （推荐）Linux / Windows / macOS 均可
+- Node.js 16+
+- Wails CLI (`go install github.com/wailsapp/wails/v2/cmd/wails@latest`)
 
----
+### 🛠️ 本地开发指南
 
-## 🚀 快速启动（国内环境）
-
-### 一条命令运行（自动使用国内镜像）
-
-```bash
-GOPROXY=https://goproxy.cn,direct go run main.go
-```
-
-> 首次运行会自动下载依赖，后续可直接 `go run main.go`
-
----
-
-## 🌐 访问方式
-
-服务默认监听 **3027 端口**，启动后：
-
-- 聊天页面：`http://<服务器IP>:3027/`
-- 示例：`http://192.168.1.100:3027`（内网）或 `http://your-domain.com:3027`（公网）
-
-> 💡 建议搭配 Nginx 反向代理 + HTTPS 用于公网部署。
-
----
-
-## 🔒 安全提醒（重要！）
-
-本项目为**演示/内网用途设计**，若部署到公网，请务必：
-
-1. **限制文件上传类型**（仅允许 `.jpg`, `.png`, `.pdf` 等）
-2. **重命名上传文件**（避免路径遍历或恶意脚本执行）
-3. **不要开放 `uploads` 目录的执行权限**
-4. **启用 HTTPS/WSS**（防止消息被窃听）
-5. **考虑添加身份验证**（当前无登录机制）
-
-> ⚠️ 未经加固的公网部署可能导致服务器被入侵！
+#### 1. 初始化项目
+首先克隆项目并安装后端和前端的依赖：
 
 ```bash
-# 默认启动
-go run main.go
+# 1. 安装 Go 依赖
+go mod tidy
 
-# 自定义配置
-./gochat -port=9000 -upload-dir=chat_files -max-size=200M
-
-# Windows
-# 正常就直接运行exe
-go-chat.exe -max-size=1.5G -upload-dir="D:\chat\uploads"
-
-
+# 2. 安装前端依赖
+cd frontend
+npm install
+cd ..
 ```
+
+#### 2. 启动开发模式 (推荐)
+使用 Wails 提供的开发命令，它会同时启动后端服务和前端开发服务器：
+
+```bash
+wails dev
+```
+
+启动成功后：
+- **桌面应用**：会自动弹出窗口。
+- **浏览器访问**：会自动打开 `http://localhost:34115` (Wails 开发服务器) 或连接 `http://localhost:3027` (后端 HTTP 服务)。
+- **热重载**：修改 Go 代码或 Vue 代码，应用会自动重新编译或刷新。
+
+#### 3. 分别运行 (高级)
+如果你想单独调试，也可以分别运行：
+
+```bash
+# 终端 1: 运行前端 (Vite)
+cd frontend
+npm run dev
+
+# 终端 2: 运行后端 (Wails)
+wails dev
+```
+*(注意：通常直接用 `wails dev` 就足够了)*
+
+### 构建命令
+本项目提供了一键构建脚本 `build.sh`：
+
+```bash
+# 构建当前系统版本
+./build.sh
+
+# 一键构建所有平台版本 (Windows, macOS, Linux)
+./build.sh -a
+
+# 构建指定平台
+./build.sh -p windows       # Windows
+./build.sh -p macos-arm64   # macOS (Apple Silicon)
+./build.sh -p macos-intel   # macOS (Intel)
+./build.sh -p linux         # Linux
+```
+
+构建产物将输出到 `build/bin/` 目录。
